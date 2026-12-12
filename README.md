@@ -548,16 +548,18 @@ cd 米游社签到
 
 ```powershell
 uv venv --python 3.11
-uv sync
+uv sync --frozen
 ```
 
-这会在项目目录下创建 `.venv`，并安装项目运行所需依赖。日常使用时不需要手动激活虚拟环境，后续命令直接通过 `uv run` 执行即可。
+这会在项目目录下创建 `.venv`，并按 `uv.lock` 安装项目运行所需依赖。日常使用时不需要手动激活虚拟环境，后续命令直接通过 `uv run` 执行即可。
 
 如果下载依赖很慢，可以临时使用镜像源：
 
 ```powershell
 uv sync --index-url https://pypi.tuna.tsinghua.edu.cn/simple
 ```
+
+使用镜像源或不同版本的 uv 时，uv 可能会自动改写 `uv.lock`。这属于正常现象，WebUI 的检查更新不会把它当作本地修改，一键更新前也会自动还原。
 
 ### 4. 启动 Web 控制台
 
