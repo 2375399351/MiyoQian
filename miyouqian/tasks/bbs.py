@@ -10,10 +10,11 @@ from typing import Any, Callable
 
 from .. import constants as c
 from ..auth.login import refresh_cookie_token
-from ..core import captcha, cookies, crypto
+from ..core import captcha, crypto
 from ..core import device as devicelib
 from ..core.config import parse_bool
 from ..core.http import ApiClient
+from ..core.verification import CAPTCHA_RETCODE, Verifier, app_headers, captcha_max_retries
 
 
 MISSION_IDS = {58: "checkin", 59: "read", 60: "like", 61: "share"}
@@ -56,6 +57,7 @@ class BbsTasks:
         self.bbs_config = config.get("bbs", {})
         self.device = config["device"]
         self.emit = emit
+        self.verifier = Verifier(client, config, account, self.device, emit)
 
     def run(self) -> list[str]:
         messages: list[str] = []
@@ -166,29 +168,7 @@ class BbsTasks:
         return messages
 
     def _headers(self) -> dict[str, str]:
-        headers = {
-            "DS": crypto.ds(web=False),
-            "cookie": cookies.stoken_cookie(self.account),
-            "x-rpc-client_type": "2",
-            "x-rpc-app_version": c.BBS_VERSION,
-            "x-rpc-sys_version": devicelib.sys_version(self.device),
-            "x-rpc-channel": "miyousheluodi",
-            "x-rpc-device_id": str(self.device["id"]),
-            "x-rpc-device_name": devicelib.device_name(self.device),
-            "x-rpc-device_model": devicelib.device_model(self.device),
-            "x-rpc-h265_supported": "1",
-            "Referer": "https://app.mihoyo.com",
-            "Content-Type": "application/json; charset=UTF-8",
-            "Host": "bbs-api.miyoushe.com",
-            "x-rpc-verify_key": c.PASSPORT_APP_ID,
-            "x-rpc-csm_source": "home",
-            "User-Agent": "okhttp/4.9.3",
-        }
-        # 没有可用的 fp 就不带这个头，不拿随机串顶替
-        device_fp = devicelib.effective_fp(self.device)
-        if device_fp:
-            headers["x-rpc-device_fp"] = device_fp
-        return headers
+        return app_headers(self.account, self.device)
 
     def _web_headers(self) -> dict[str, str]:
         return {
@@ -202,11 +182,7 @@ class BbsTasks:
         }
 
     def _task_state(self, retried: bool = False) -> dict[str, Any]:
-        data = self.client.get_json(
-            c.BBS_TASKS_URL,
-            params={"point_sn": "myb"},
-            headers=self._web_headers(),
-        )
+        data = self.verifier.get(c.BBS_TASKS_URL, self._web_headers, "米游币任务状态", params={"point_sn": "myb"})
         if data.get("retcode") == -100 and not retried:
             if refresh_cookie_token(self.client, self.account, self.device):
                 return self._task_state(retried=True)
@@ -248,8 +224,11 @@ class BbsTasks:
             try:
                 self._add(messages, f"正在进行{forum['name']}社区签到")
                 body = json.dumps({"gids": forum["id"]}, separators=(",", ":"))
-                headers["DS"] = crypto.ds_x6(body=body)
-                data = self.client.post_json(c.BBS_SIGN_URL, content=body, headers=headers)
+                data = self.verifier.send(
+                    lambda extra: self._community_sign_once(headers, body, extra),
+                    "社区签到",
+                    lambda message: self._add(messages, message),
+                )
                 if data.get("retcode") == 0:
                     self._add(messages, f"{forum['name']} 社区签到成功")
                     success.append(f"{forum['name']}社区签到")
@@ -258,27 +237,9 @@ class BbsTasks:
                 elif data.get("retcode") == 1008:
                     self._add(messages, f"{forum['name']} 社区签到成功（今日已签到）")
                     success.append(f"{forum['name']}社区签到")
-                elif data.get("retcode") == 1034:
-                    retry_data = self._retry_bbs_captcha_request(
-                        messages,
-                        "社区签到",
-                        lambda challenge: self._community_sign_once(headers, body, challenge),
-                    )
-                    if retry_data.get("retcode") == 0:
-                        self._add(messages, f"{forum['name']} 社区签到成功")
-                        success.append(f"{forum['name']}社区签到")
-                        if remaining is not None:
-                            remaining -= 1
-                    elif retry_data.get("retcode") == 1008:
-                        self._add(messages, f"{forum['name']} 社区签到成功（今日已签到）")
-                        success.append(f"{forum['name']}社区签到")
-                    elif not captcha.is_enabled(self.config):
-                        self._add(messages, f"{forum['name']} 社区签到触发验证码，已跳过")
-                        failed.append(f"{forum['name']}社区签到触发验证码")
-                    else:
-                        reason = str(retry_data.get("message") or "未知错误")
-                        self._add(messages, f"{forum['name']} 社区签到验证码重试失败: {reason}")
-                        failed.append(f"{forum['name']}社区签到触发验证码")
+                elif data.get("retcode") == CAPTCHA_RETCODE:
+                    self._add(messages, self._captcha_failure(f"{forum['name']} 社区签到"))
+                    failed.append(f"{forum['name']}社区签到触发验证码")
                 else:
                     reason = str(data.get("message") or "未知错误")
                     self._add(messages, f"{forum['name']} 社区签到失败: {reason}")
@@ -312,8 +273,10 @@ class BbsTasks:
 
     def _forum_posts(self, forum: dict[str, str]) -> list[tuple[str, str, str]]:
         gids = forum["id"]
-        data = self.client.get_json(
+        data = self.verifier.get(
             c.BBS_POST_LIST_URL,
+            self._headers,
+            "获取帖子列表",
             params={
                 "forum_id": forum["forum_id"],
                 "is_good": "false",
@@ -321,7 +284,6 @@ class BbsTasks:
                 "page_size": 20,
                 "sort_type": 1,
             },
-            headers=self._headers(),
         )
         raw_posts = data.get("data", {}).get("list", []) if data.get("retcode") == 0 else []
         posts: list[tuple[str, str, str]] = []
@@ -341,7 +303,9 @@ class BbsTasks:
         for post_id, title, _gids in posts:
             try:
                 self._add(messages, f"正在浏览: {title}")
-                data = self.client.get_json(c.BBS_DETAIL_URL, params={"post_id": post_id}, headers=self._headers())
+                data = self.verifier.get(
+                    c.BBS_DETAIL_URL, self._headers, "看帖", lambda m: self._add(messages, m), params={"post_id": post_id}
+                )
                 if data.get("message") == "OK":
                     self._add(messages, f"阅读成功: {title}")
                     success.append(f"看帖 {title}")
@@ -364,46 +328,17 @@ class BbsTasks:
         for post_id, title, gids in posts:
             try:
                 self._add(messages, f"正在点赞: {title}")
-                data = self.client.post_json(
-                    c.BBS_LIKE_URL,
-                    json={"post_id": post_id, "is_cancel": False, "gids": gids},
-                    headers=self._headers(),
-                )
+                data = self._upvote(post_id, gids, False, lambda m: self._add(messages, m))
                 if data.get("message") == "OK":
                     self._add(messages, f"点赞成功: {title}")
                     success.append(f"点赞 {title}")
                     if self.bbs_config.get("cancel_like", True):
                         self._sleep()
                         self._add(messages, f"正在取消点赞: {title}")
-                        self.client.post_json(
-                            c.BBS_LIKE_URL,
-                            json={"post_id": post_id, "is_cancel": True, "gids": gids},
-                            headers=self._headers(),
-                        )
-                elif data.get("retcode") == 1034:
-                    retry_data = self._retry_bbs_captcha_request(
-                        messages,
-                        "点赞",
-                        lambda challenge: self._like_once(post_id, gids, challenge),
-                    )
-                    if retry_data.get("message") == "OK":
-                        self._add(messages, f"点赞成功: {title}")
-                        success.append(f"点赞 {title}")
-                        if self.bbs_config.get("cancel_like", True):
-                            self._sleep()
-                            self._add(messages, f"正在取消点赞: {title}")
-                            self.client.post_json(
-                                c.BBS_LIKE_URL,
-                                json={"post_id": post_id, "is_cancel": True, "gids": gids},
-                                headers=self._headers(),
-                            )
-                    elif not captcha.is_enabled(self.config):
-                        self._add(messages, f"点赞触发验证码，已跳过: {title}")
-                        failed.append(f"点赞 {title} 触发验证码")
-                    else:
-                        reason = str(retry_data.get("message") or "未知错误")
-                        self._add(messages, f"点赞验证码重试失败: {title} ({reason})")
-                        failed.append(f"点赞 {title} 触发验证码")
+                        self._upvote(post_id, gids, True, lambda m: self._add(messages, m))
+                elif data.get("retcode") == CAPTCHA_RETCODE:
+                    self._add(messages, self._captcha_failure(f"点赞 {title}"))
+                    failed.append(f"点赞 {title} 触发验证码")
                 else:
                     reason = str(data.get("message") or "未知错误")
                     self._add(messages, f"点赞失败: {title} ({reason})")
@@ -427,10 +362,12 @@ class BbsTasks:
         for post_id, title, _gids in posts:
             try:
                 self._add(messages, f"正在分享: {title}")
-                data = self.client.get_json(
+                data = self.verifier.get(
                     c.BBS_SHARE_URL,
+                    self._headers,
+                    "分享",
+                    lambda m: self._add(messages, m),
                     params={"entity_id": post_id, "entity_type": 1},
-                    headers=self._headers(),
                 )
                 if data.get("message") == "OK":
                     self._add(messages, f"分享成功: {title}")
@@ -452,85 +389,23 @@ class BbsTasks:
         if self.emit:
             self.emit(message)
 
-    def _community_sign_once(self, base_headers: dict[str, str], body: str, challenge: str) -> dict[str, Any]:
-        headers = dict(base_headers)
-        headers["x-rpc-challenge"] = challenge
-        headers["DS"] = crypto.ds_x6(body=body)
+    def _community_sign_once(self, base_headers: dict[str, str], body: str, extra: dict[str, str]) -> dict[str, Any]:
+        headers = {**base_headers, **extra, "DS": crypto.ds_x6(body=body)}
         return self.client.post_json(c.BBS_SIGN_URL, content=body, headers=headers)
 
-    def _like_once(self, post_id: str, gids: str, challenge: str) -> dict[str, Any]:
-        headers = self._headers()
-        headers["x-rpc-challenge"] = challenge
-        return self.client.post_json(
+    def _upvote(self, post_id: str, gids: str, cancel: bool, log: Callable[[str], None]) -> dict[str, Any]:
+        return self.verifier.post(
             c.BBS_LIKE_URL,
-            json={"post_id": post_id, "is_cancel": False, "gids": gids},
-            headers=headers,
+            self._headers,
+            "取消点赞" if cancel else "点赞",
+            log,
+            json={"post_id": post_id, "is_cancel": cancel, "gids": gids},
         )
 
-    def _retry_bbs_captcha_request(
-        self,
-        messages: list[str],
-        scene: str,
-        request: Callable[[str], dict[str, Any]],
-    ) -> dict[str, Any]:
+    def _captcha_failure(self, scene: str) -> str:
         if not captcha.is_enabled(self.config):
-            return {"retcode": 1034, "message": "触发验证码"}
-        max_retries = captcha_max_retries(self.config)
-        last_data: dict[str, Any] = {"retcode": 1034, "message": "触发验证码"}
-        for attempt in range(1, max_retries + 1):
-            challenge = self._pass_bbs_captcha(messages, scene, attempt, max_retries)
-            if not challenge:
-                last_data = {"retcode": 1034, "message": "验证码处理失败"}
-                continue
-            last_data = request(challenge)
-            if last_data.get("retcode") in (0, 1008) or last_data.get("message") == "OK":
-                return last_data
-            if attempt < max_retries:
-                self._add(messages, f"{scene}验证码提交失败，准备重新获取验证码")
-        return last_data
-
-    def _pass_bbs_captcha(self, messages: list[str], scene: str, attempt: int, max_retries: int) -> str:
-        provider = captcha.active_provider_label(self.config)
-        self._add(messages, f"{scene}触发验证码，正在调用{provider}识别({attempt}/{max_retries})")
-        create_data = self.client.get_json(c.BBS_CREATE_VERIFICATION_URL, headers=self._headers())
-        if create_data.get("retcode") != 0:
-            self._add(messages, f"{scene}验证码初始化失败: {create_data.get('message')}")
-            return ""
-        raw = create_data.get("data") or {}
-        gt = str(raw.get("gt") or "")
-        challenge = str(raw.get("challenge") or "")
-        if not gt or not challenge:
-            self._add(messages, f"{scene}验证码初始化结果缺少 gt/challenge")
-            return ""
-        geetest_success = parse_optional_int(raw.get("success"))
-        solution = captcha.solve_bbs_captcha(
-            self.client,
-            self.config,
-            gt,
-            challenge,
-            geetest_success=geetest_success,
-            emit=self.emit,
-        )
-        if not solution:
-            self._add(messages, f"{scene}验证码识别失败，准备重新获取验证码")
-            return ""
-        verify_data = self.client.post_json(
-            c.BBS_VERIFY_VERIFICATION_URL,
-            json={
-                "geetest_challenge": solution.challenge,
-                "geetest_validate": solution.validate,
-                "geetest_seccode": f"{solution.validate}|jordan",
-            },
-            headers=self._headers(),
-        )
-        if verify_data.get("retcode") != 0:
-            self._add(messages, f"{scene}验证码校验失败，准备重新获取验证码: {verify_data.get('message')}")
-            return ""
-        passed_challenge = str((verify_data.get("data") or {}).get("challenge") or "")
-        if not passed_challenge:
-            self._add(messages, f"{scene}验证码校验结果缺少 challenge，准备重新获取验证码")
-            return ""
-        return passed_challenge
+            return f"{scene} 触发验证码，未开启验证码识别，已跳过"
+        return f"{scene} 触发验证码，识别 {captcha_max_retries(self.config)} 次仍未通过"
 
     def _sleep(self) -> None:
         span = self.bbs_config.get("delay_seconds", [1, 3])
@@ -546,10 +421,3 @@ def parse_optional_int(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
-
-
-def captcha_max_retries(config: dict[str, Any]) -> int:
-    try:
-        return max(int(config.get("captcha", {}).get("max_retries") or 3), 1)
-    except (TypeError, ValueError):
-        return 3

@@ -997,17 +997,23 @@ captcha:
 | `channels[].api_key` | 自定义接口的 API Key，选填；填写后通过请求头 `X-API-Key` 发送，留空则不发送（仅 `custom`） |
 | `channels[].timeout` | 调用打码接口的超时时间，单位秒；`damagou` 默认 60，`custom` 默认 120 |
 
-打码狗的 `type` 默认不需要设置；识别困难时可以在配置文件中给该渠道补 `type: "1006"`，会增加积分消耗。
+打码狗的 `type` 默认不需要设置；识别困难时可以在配置文件中给该渠道补 `type: "1006"`，会增加积分消耗。该参数只对极验三代生效，四代会自动改用打码狗的四代识别接口。
 
 #### 自定义接口
 
-选择「自定义接口」后，项目会按固定规范调用你填写的打码服务：`GET {url}?gt=...&challenge=...`，按需通过请求头 `X-API-Key` 鉴权，响应为统一的 `code` / `message` / `request_id` / `data` 信封，`code = 0` 时取 `data.validate` 作为识别结果。完整的请求、响应与错误码规范见 [`miyouqian/webui/custom-captcha-api.md`](miyouqian/webui/custom-captcha-api.md)；在 Web 控制台选中「自定义接口」后，也可以点击「查看规范」在页面内阅读，或点击「复制规范」一键复制全文。
+选择「自定义接口」后，项目会按固定规范调用你填写的打码服务，并根据米游社返回的验证码自动判断极验版本：三代为 `GET {url}?version=3&gt=...&challenge=...`，四代为 `GET {url}?version=4&captcha_id=...&risk_type=...`；按需通过请求头 `X-API-Key` 鉴权，响应为统一的 `code` / `message` / `request_id` / `data` 信封，`code = 0` 时三代取 `data.validate`，四代取 `data.lot_number` / `captcha_output` / `pass_token` / `gen_time` 作为识别结果。完整的请求、响应与错误码规范见 [`miyouqian/webui/custom-captcha-api.md`](miyouqian/webui/custom-captcha-api.md)；在 Web 控制台选中「自定义接口」后，也可以点击「查看规范」在页面内阅读，或点击「复制规范」一键复制全文。
 
 调用时的处理方式：
 
 - `42901`（频率限制）、`50301` / `50302`（服务繁忙或排队超时）：按响应头 `Retry-After` 等待后用同一个验证码重试（服务端此时还没开始识别），等待超过 60 秒则不再等待；单次识别最多请求 3 次。
 - 其余非 `0` 的 `code`（包括 `50001` / `50000`）一律视为失败，不会在接口层重试：极验的验证码用过一次就作废，原样重发只会被秒拒。失败信息会带上 `code` 和 `request_id`（如有）写入日志，随后由下方的「重新获取验证码」流程处理。
 - `url` 按填写的完整地址原样请求，不会自动追加路径。`api_key` 会在配置变更日志中脱敏，请勿提交到公开仓库。
+
+开启验证码识别后，以下情况会自动打码：
+
+- 游戏签到、米游币任务（任务状态、签到、看帖、点赞、分享）、商品兑换等任何米游社接口返回 `1034`：调用 `createVerification` 获取验证码，识别并通过 `verifyVerification` 校验后，带上 `x-rpc-challenge` 重发原请求。这一步需要账号有 `stoken`。
+- 游戏签到返回 `success = 1`（风控）：沿用签到返回的 `gt` / `challenge` 识别后重签。
+- 验证码登录要求人机验证（`x-rpc-aigis`）：先自动识别；未开启识别或识别失败时，再弹出官方验证窗口手动完成。
 
 识别、校验或提交失败时，会重新获取验证码并重试，最多执行 `max_retries` 次。
 如果打码狗识别接口返回错误且错误信息包含“余额”，任务会按失败状态通过已配置的推送渠道发送“打码狗余额不足”通知。
